@@ -30,12 +30,14 @@ struct ExtendedTabbarView: View {
 			ForEach(TabEnum.defaultTabs, id: \.rawValue) { tab in
 				Tab(tab.title, systemImage: tab.icon, value: tab.rawValue) {
 					TabEnum.view(for: tab)
+						.duoScreenDropTarget()
 				}
 			}
 			
 			ForEach(TabEnum.customizableTabs, id: \.rawValue) { tab in
 				Tab(tab.title, systemImage: tab.icon, value: tab.rawValue) {
 					TabEnum.view(for: tab)
+						.duoScreenDropTarget()
 				}
 				.customizationID("tab.\(tab.rawValue)")
 				.defaultVisibility(.hidden, for: .tabBar)

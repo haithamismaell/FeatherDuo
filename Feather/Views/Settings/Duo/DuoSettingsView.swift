@@ -10,7 +10,10 @@ import NimbleViews
 
 struct DuoSettingsView: View {
 	@ObservedObject private var duo = DuoEnvironmentState.shared
+	@ObservedObject private var optionsManager = OptionsManager.shared
 	@AppStorage("FeatherDuo.glassIcons") private var _glassIcons: Bool = false
+	@AppStorage(DuoDocumentPickerPresenter.multiSelectSettingKey) private var _filePickerMultiSelect: Bool = false
+	@State private var _isLogSheetPresenting = false
 	
 	var body: some View {
 		NBList("Duo Display & Style") {
@@ -18,6 +21,22 @@ struct DuoSettingsView: View {
 				_liveTelemetryCard()
 					.listRowInsets(EdgeInsets())
 					.listRowBackground(Color.clear)
+			}
+			
+			NBSection("Duo SDK Patcher (Signing Default)") {
+				Toggle(isOn: $optionsManager.options.experiment_supportDuoSDK) {
+					Label("Force iPhone Duo Display (SDK 27.1)", systemImage: "rectangle.split.2x1")
+				}
+				Toggle(isOn: $optionsManager.options.experiment_unlockDuoOrientations) {
+					Label("Unlock Duo Orientations & Split View", systemImage: "arrow.up.left.and.arrow.down.right")
+				}
+				Button {
+					_isLogSheetPresenting = true
+				} label: {
+					Label("View Signing Console", systemImage: "terminal")
+				}
+			} footer: {
+				Text("Automatically upgrades arm64 executables below SDK 27.1 to iOS 27.1 (0x001B0100) and cleans duplicate LC_RPATH entries during signing. Can also be toggled per-app or via 1-tap Presets.")
 			}
 			
 			NBSection("Startup") {
@@ -28,6 +47,14 @@ struct DuoSettingsView: View {
 				}
 			} footer: {
 				Text("Choose which tab Feather Duo opens on launch. Defaults to Library.")
+			}
+			
+			NBSection("Files Picker") {
+				Toggle(isOn: $_filePickerMultiSelect) {
+					Label("Multi-Select in Files Picker", systemImage: "checklist")
+				}
+			} footer: {
+				Text("Off (recommended): tapping a file imports immediately in 1 tap and iOS automatically remembers the last folder you visited. Turn on if you want to select multiple files at once.")
 			}
 			
 			NBSection("Adaptive Layout") {
@@ -68,6 +95,9 @@ struct DuoSettingsView: View {
 				LabeledContent("SDK Target", value: "iOS 27.2 Native Edge-to-Edge")
 				LabeledContent("Multitasking", value: "Split View & Multi-Scene Enabled")
 			}
+		}
+		.sheet(isPresented: $_isLogSheetPresenting) {
+			DuoSigningLogSheet()
 		}
 	}
 	

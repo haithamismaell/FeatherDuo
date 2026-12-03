@@ -14,6 +14,7 @@ struct TabbarView: View {
 		TabView(selection: $selectedTab) {
 			ForEach(TabEnum.defaultTabs, id: \.hashValue) { tab in
 				TabEnum.view(for: tab)
+					.duoScreenDropTarget()
 					.tabItem {
 						Label(tab.title, systemImage: tab.icon)
 					}

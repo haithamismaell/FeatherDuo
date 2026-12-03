@@ -23,6 +23,14 @@ struct LibraryInfoView: View {
 				}
 				
 				_infoSection(for: app)
+				if let dir = Storage.shared.getAppDirectory(for: app),
+				   let inspection = DuoSDKPatcher.inspectAppBundle(at: dir) {
+					Section {
+						DuoReadinessCardView(inspection: inspection)
+							.listRowInsets(EdgeInsets())
+							.listRowBackground(Color.clear)
+					}
+				}
 				_certSection(for: app)
 				_bundleSection(for: app)
 				_executableSection(for: app)

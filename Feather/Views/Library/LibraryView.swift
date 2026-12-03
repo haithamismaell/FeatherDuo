@@ -16,9 +16,18 @@ struct LibraryView: View {
 	@StateObject var downloadManager = DownloadManager.shared
 	@StateObject var updateManager = UpdateManager.shared
 	
+	@AppStorage("feather.selectedCert") private var _storedSelectedCert: Int = 0
 	@State private var _selectedInfoAppPresenting: AnyApp?
 	@State private var _selectedSigningAppPresenting: AnyApp?
 	@State private var _selectedInstallAppPresenting: AnyApp?
+	@State private var _pendingSignWithTweakApp: AppInfoPresentable?
+	@State private var _isQuickTweakPickerPresenting = false
+	@State private var _pendingInitialTweaks: [URL] = []
+	@State private var _batchSigningApps: [AppInfoPresentable] = []
+	@State private var _isBatchSigningPresenting = false
+	@State private var _isLogSheetPresenting = false
+	@State private var _isExportingDuoIPA = false
+	@State private var _certBannerDismissed = false
 	@State private var _inspectedAppUUID: String?
 	@State private var _columnVisibility: NavigationSplitViewVisibility = .all
 	
@@ -82,6 +91,17 @@ struct LibraryView: View {
 		animation: .snappy
 	) private var _sources: FetchedResults<AltSource>
 	
+	@FetchRequest(
+		entity: CertificatePair.entity(),
+		sortDescriptors: [NSSortDescriptor(keyPath: \CertificatePair.date, ascending: false)],
+		animation: .snappy
+	) private var _certificates: FetchedResults<CertificatePair>
+	
+	private var _activeCertificate: CertificatePair? {
+		guard _storedSelectedCert >= 0, _storedSelectedCert < _certificates.count else { return nil }
+		return _certificates[_storedSelectedCert]
+	}
+	
 	// MARK: Body
 	var body: some View {
 		Group {
@@ -94,14 +114,65 @@ struct LibraryView: View {
 		.sheet(item: $_selectedInfoAppPresenting) { app in
 			LibraryInfoView(app: app.base)
 		}
+		.sheet(isPresented: $_isBatchSigningPresenting) {
+			DuoBatchSigningSheet(apps: _batchSigningApps) {
+				_selectedAppUUIDs.removeAll()
+				_editMode = .inactive
+			}
+		}
+		.sheet(isPresented: $_isLogSheetPresenting) {
+			DuoSigningLogSheet()
+		}
+		.overlay {
+			if _isExportingDuoIPA {
+				VStack(spacing: 12) {
+					ProgressView()
+					Text("Patching SDK 27.1 & Exporting IPA…")
+						.font(.subheadline.weight(.semibold))
+				}
+				.padding(.horizontal, 24)
+				.padding(.vertical, 18)
+				.duoLiquidGlassSurface(cornerRadius: 22)
+				.shadow(color: .black.opacity(0.18), radius: 14, y: 6)
+			}
+		}
 		.sheet(item: $_selectedInstallAppPresenting) { app in
 			InstallPreviewView(app: app.base, isSharing: app.archive)
 				.presentationDetents([.height(220)])
 				.presentationDragIndicator(.visible)
 		}
 		.fullScreenCover(item: $_selectedSigningAppPresenting) { app in
-			SigningView(app: app.base)
+			SigningView(app: app.base, initialTweaks: _pendingInitialTweaks)
 				.compatNavigationTransition(id: app.base.uuid ?? "", ns: _namespace)
+				.onDisappear {
+					_pendingInitialTweaks = []
+				}
+		}
+		.duoFileImporter(
+			isPresented: $_isQuickTweakPickerPresenting,
+			allowedContentTypes: [.dylib, .deb],
+			allowsMultipleSelection: true
+		) { urls in
+			guard let targetApp = _pendingSignWithTweakApp else { return }
+			_pendingSignWithTweakApp = nil
+			guard !urls.isEmpty else { return }
+			
+			let group = DispatchGroup()
+			var staged: [URL] = []
+			for url in urls {
+				DuoTweakVault.shared.saveToVault(from: url)
+				group.enter()
+				DuoTweakVault.shared.stageForInjection(from: url) { stagedURL in
+					DispatchQueue.main.async {
+						staged.append(stagedURL)
+						group.leave()
+					}
+				}
+			}
+			group.notify(queue: .main) {
+				_pendingInitialTweaks = staged
+				_selectedSigningAppPresenting = AnyApp(base: targetApp)
+			}
 		}
 		.duoFileImporter(
 			isPresented: $_isImportingPresenting,
@@ -113,7 +184,12 @@ struct LibraryView: View {
 			for url in urls {
 				let id = "FeatherManualDownload_\(UUID().uuidString)"
 				let dl = downloadManager.startArchive(from: url, id: id)
-				try? downloadManager.handlePachageFile(url: url, dl: dl)
+				try? downloadManager.handlePachageFile(url: url, dl: dl) {
+					let parent = url.deletingLastPathComponent()
+					if parent.lastPathComponent.hasPrefix("FeatherPicker_") {
+						try? FileManager.default.removeItem(at: parent)
+					}
+				}
 			}
 		}
 		.alert(.localized("Import from URL"), isPresented: $_isDownloadingPresenting) {
@@ -150,6 +226,25 @@ extension LibraryView {
 	private func _duoSplitBody() -> some View {
 		NavigationSplitView(columnVisibility: $_columnVisibility) {
 			List {
+				if !_certBannerDismissed, let activeCert = _activeCertificate {
+					let banner = DuoCertHealthBanner(
+						certificate: activeCert,
+						signedAppsCount: _signedApps.count,
+						onResignAll: {
+							_batchSigningApps = _signedApps.map { $0 as AppInfoPresentable }
+							_isBatchSigningPresenting = true
+						},
+						onDismiss: { _certBannerDismissed = true }
+					)
+					if banner.shouldDisplay {
+						Section {
+							banner
+								.listRowInsets(EdgeInsets())
+								.listRowBackground(Color.clear)
+						}
+					}
+				}
+				
 				if
 					!_filteredSignedApps.isEmpty,
 					_selectedScope == .all || _selectedScope == .signed
@@ -164,9 +259,15 @@ extension LibraryView {
 								selectedAppUUIDs: $_selectedAppUUIDs,
 								isInspected: _inspectedAppUUID == app.uuid,
 								embeddedInSplitList: true,
-								onInspect: { _inspectedAppUUID = app.uuid }
+								onInspect: { _inspectedAppUUID = app.uuid },
+								onExportDuoPatched: { _exportDuoPatchedIPA(for: $0) },
+								onSignWithTweak: {
+									_pendingSignWithTweakApp = $0
+									_isQuickTweakPickerPresenting = true
+								}
 							)
 							.compatMatchedTransitionSource(id: app.uuid ?? "", ns: _namespace)
+							.duoScreenDropTarget()
 						}
 					} header: {
 						HStack {
@@ -193,9 +294,15 @@ extension LibraryView {
 								selectedAppUUIDs: $_selectedAppUUIDs,
 								isInspected: _inspectedAppUUID == app.uuid,
 								embeddedInSplitList: true,
-								onInspect: { _inspectedAppUUID = app.uuid }
+								onInspect: { _inspectedAppUUID = app.uuid },
+								onExportDuoPatched: { _exportDuoPatchedIPA(for: $0) },
+								onSignWithTweak: {
+									_pendingSignWithTweakApp = $0
+									_isQuickTweakPickerPresenting = true
+								}
 							)
 							.compatMatchedTransitionSource(id: app.uuid ?? "", ns: _namespace)
+							.duoScreenDropTarget()
 						}
 					} header: {
 						HStack {
@@ -209,6 +316,7 @@ extension LibraryView {
 				}
 			}
 			.listStyle(.insetGrouped)
+			.duoScreenDropTarget()
 			.navigationTitle(.localized("Library"))
 			.searchable(text: $_searchText, placement: .platform())
 			.compatSearchScopes($_selectedScope) {
@@ -234,8 +342,13 @@ extension LibraryView {
 					signedCount: _signedApps.count,
 					importedCount: _importedApps.count,
 					onSign: { _selectedSigningAppPresenting = AnyApp(base: $0) },
+					onSignWithTweak: {
+						_pendingSignWithTweakApp = $0
+						_isQuickTweakPickerPresenting = true
+					},
 					onInstall: { _selectedInstallAppPresenting = AnyApp(base: $0) },
 					onExport: { _selectedInstallAppPresenting = AnyApp(base: $0, archive: true) },
+					onExportDuoPatched: { _exportDuoPatchedIPA(for: $0) },
 					onInfo: { _selectedInfoAppPresenting = AnyApp(base: $0) },
 					onImportFiles: { _isImportingPresenting = true },
 					onImportURL: { _isDownloadingPresenting = true },
@@ -258,6 +371,26 @@ extension LibraryView {
 	private func _compactBody() -> some View {
 		NBNavigationView(.localized("Library")) {
 			NBListAdaptable {
+				if !_certBannerDismissed, let activeCert = _activeCertificate {
+					let banner = DuoCertHealthBanner(
+						certificate: activeCert,
+						signedAppsCount: _signedApps.count,
+						onResignAll: {
+							_batchSigningApps = _signedApps.map { $0 as AppInfoPresentable }
+							_isBatchSigningPresenting = true
+						},
+						onDismiss: { _certBannerDismissed = true }
+					)
+					if banner.shouldDisplay {
+						Section {
+							banner
+								.listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+								.listRowSeparator(.hidden)
+								.listRowBackground(Color.clear)
+						}
+					}
+				}
+				
 				if
 					!_filteredSignedApps.isEmpty,
 					_selectedScope == .all || _selectedScope == .signed
@@ -272,9 +405,15 @@ extension LibraryView {
 								selectedInfoAppPresenting: $_selectedInfoAppPresenting,
 								selectedSigningAppPresenting: $_selectedSigningAppPresenting,
 								selectedInstallAppPresenting: $_selectedInstallAppPresenting,
-								selectedAppUUIDs: $_selectedAppUUIDs
+								selectedAppUUIDs: $_selectedAppUUIDs,
+								onExportDuoPatched: { _exportDuoPatchedIPA(for: $0) },
+								onSignWithTweak: {
+									_pendingSignWithTweakApp = $0
+									_isQuickTweakPickerPresenting = true
+								}
 							)
 							.compatMatchedTransitionSource(id: app.uuid ?? "", ns: _namespace)
+							.duoScreenDropTarget()
 						}
 					}
 				}
@@ -293,13 +432,20 @@ extension LibraryView {
 								selectedInfoAppPresenting: $_selectedInfoAppPresenting,
 								selectedSigningAppPresenting: $_selectedSigningAppPresenting,
 								selectedInstallAppPresenting: $_selectedInstallAppPresenting,
-								selectedAppUUIDs: $_selectedAppUUIDs
+								selectedAppUUIDs: $_selectedAppUUIDs,
+								onExportDuoPatched: { _exportDuoPatchedIPA(for: $0) },
+								onSignWithTweak: {
+									_pendingSignWithTweakApp = $0
+									_isQuickTweakPickerPresenting = true
+								}
 							)
 							.compatMatchedTransitionSource(id: app.uuid ?? "", ns: _namespace)
+							.duoScreenDropTarget()
 						}
 					}
 				}
 			}
+			.duoScreenDropTarget()
 			.searchable(text: $_searchText, placement: .platform())
 			.compatSearchScopes($_selectedScope) {
 				ForEach(Scope.allCases, id: \.displayName) { scope in
@@ -333,6 +479,7 @@ extension LibraryView {
 					NBButton(.localized("Import"), style: .text)
 				}
 			}
+			.duoScreenDropTarget()
 		}
 	}
 	
@@ -396,6 +543,20 @@ extension LibraryView {
 				.disabled(allUUIDs.isEmpty)
 			}
 			
+			ToolbarItem(placement: .topBarTrailing) {
+				Button {
+					_batchSigningApps = _getSelectedApps()
+					guard !_batchSigningApps.isEmpty else { return }
+					_isBatchSigningPresenting = true
+				} label: {
+					Label(
+						_selectedAppUUIDs.isEmpty ? "Sign" : "Sign (\(_selectedAppUUIDs.count))",
+						systemImage: "signature"
+					)
+				}
+				.disabled(_selectedAppUUIDs.isEmpty)
+			}
+			
 			NBToolbarButton(
 				_selectedAppUUIDs.isEmpty
 					? .localized("Delete")
@@ -452,16 +613,53 @@ extension LibraryView {
 		Button(.localized("Import from URL"), systemImage: "globe") {
 			_isDownloadingPresenting = true
 		}
+		Divider()
+		Button("Signing Console", systemImage: "terminal") {
+			_isLogSheetPresenting = true
+		}
 	}
 }
 
-// MARK: - Extension: Bulk Delete & Updates
+// MARK: - Extension: Bulk Actions, Duo Export & Updates
 extension LibraryView {
-	private func _bulkDeleteSelectedApps() {
-		let selectedApps = _getAllApps().filter { app in
+	private func _getSelectedApps() -> [AppInfoPresentable] {
+		_getAllApps().filter { app in
 			guard let uuid = app.uuid else { return false }
 			return _selectedAppUUIDs.contains(uuid)
 		}
+	}
+	
+	private func _exportDuoPatchedIPA(for app: AppInfoPresentable) {
+		guard !_isExportingDuoIPA else { return }
+		_isExportingDuoIPA = true
+		let unlockOrientations = OptionsManager.shared.options.experiment_unlockDuoOrientations
+		
+		Task {
+			do {
+				let exportedURL = try await DuoSDKPatcher.exportUnsignedPatchedIPA(
+					for: app,
+					unlockOrientations: unlockOrientations
+				)
+				await MainActor.run {
+					_isExportingDuoIPA = false
+					UINotificationFeedbackGenerator().notificationOccurred(.success)
+					UIActivityViewController.show(activityItems: [exportedURL])
+				}
+			} catch {
+				await MainActor.run {
+					_isExportingDuoIPA = false
+					DuoSigningLogger.shared.finishSession(success: false, message: error.localizedDescription)
+					UIAlertController.showAlertWithOk(
+						title: "Duo SDK Patcher",
+						message: error.localizedDescription
+					)
+				}
+			}
+		}
+	}
+	
+	private func _bulkDeleteSelectedApps() {
+		let selectedApps = _getSelectedApps()
 		
 		for app in selectedApps {
 			if _inspectedAppUUID == app.uuid {

@@ -175,7 +175,7 @@ class DownloadManager: NSObject, ObservableObject {
 
 extension DownloadManager: URLSessionDownloadDelegate {
 	
-	func handlePachageFile(url: URL, dl: Download) throws {
+	func handlePachageFile(url: URL, dl: Download, onComplete: (() -> Void)? = nil) throws {
 		FR.handlePackageFile(url, download: dl) { err in
 			if err != nil {
 				let generator = UINotificationFeedbackGenerator()
@@ -194,6 +194,7 @@ extension DownloadManager: URLSessionDownloadDelegate {
 					self._updateBackgroundAudioState()
 					#endif
 				}
+				onComplete?()
 			}
 		}
 	}

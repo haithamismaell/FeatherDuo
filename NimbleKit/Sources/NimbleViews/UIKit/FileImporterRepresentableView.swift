@@ -4,8 +4,9 @@
 //
 //  Native modal UIDocumentPickerViewController presenter for iPhone Duo (iOS 27.2).
 //  Presents UIDocumentPickerViewController directly via UIViewController.present(_:animated:)
-//  instead of embedding DOCRemoteViewController inside a SwiftUI .sheet UIHostingController,
-//  eliminating blank-screen XPC timeouts, menu-dismissal races, and dynamic-UTI stalls.
+//  with asCopy: true and concrete UTType.data fallback. Defaults to single-tap selection
+//  (optional multi-select toggle in Duo Settings) so tapping a file imports immediately
+//  and iOS DocumentManager automatically remembers the last visited folder.
 //
 
 import SwiftUI
@@ -17,6 +18,8 @@ import UniformTypeIdentifiers
 @MainActor
 public final class DuoDocumentPickerPresenter: NSObject, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate {
 	public static let shared = DuoDocumentPickerPresenter()
+	
+	public static let multiSelectSettingKey = "FeatherDuo.filePickerMultiSelect"
 	
 	private var activeOnPicked: (([URL]) -> Void)?
 	private var activeOnDismiss: (() -> Void)?
@@ -33,18 +36,21 @@ public final class DuoDocumentPickerPresenter: NSObject, UIDocumentPickerDelegat
 		onPicked: @escaping ([URL]) -> Void,
 		onDismiss: @escaping () -> Void
 	) {
-		// Prevent overlapping presentations if tapped rapidly
 		guard !isPresentingOrScheduled, activePicker == nil else {
 			return
 		}
 		isPresentingOrScheduled = true
 		
-		// Yield briefly so any triggering UIMenu / button highlight transition finishes cleanly
-		// before attaching the out-of-process DOCRemoteViewController.
+		// Default to single-tap selection so iOS DocumentManager automatically updates
+		// and remembers the last visited folder (and 1 tap imports without hitting Open).
+		// Users can opt into multi-select in Settings -> Duo Display & Style.
+		let userAllowsMultiSelect = UserDefaults.standard.bool(forKey: Self.multiSelectSettingKey)
+		let effectiveMultiSelect = allowsMultipleSelection && userAllowsMultiSelect
+		
 		DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) { [weak self] in
 			self?._attemptPresent(
 				allowedContentTypes: allowedContentTypes,
-				allowsMultipleSelection: allowsMultipleSelection,
+				allowsMultipleSelection: effectiveMultiSelect,
 				onPicked: onPicked,
 				onDismiss: onDismiss,
 				remainingRetries: 4
@@ -77,8 +83,6 @@ public final class DuoDocumentPickerPresenter: NSObject, UIDocumentPickerDelegat
 			return
 		}
 		
-		// If the presenting controller is mid-transition (e.g. menu or sheet animating),
-		// wait for the transition coordinator instead of colliding with DOCRemoteViewController.
 		if presenter.isBeingPresented || presenter.isBeingDismissed || presenter.transitionCoordinator != nil {
 			if let coordinator = presenter.transitionCoordinator {
 				coordinator.animate(alongsideTransition: nil) { [weak self] _ in
@@ -124,12 +128,16 @@ public final class DuoDocumentPickerPresenter: NSObject, UIDocumentPickerDelegat
 	}
 	
 	/// Ensures dynamic/unregistered UTIs (like .ipa, .tipa, .dylib, .deb, .mobileprovision)
-	/// never stall DocumentManagerUICore XPC filtering on iOS 26/27 & iPhone Duo.
+	/// never stall DocumentManagerUICore XPC filtering, while avoiding UTType.item (which matches folders).
 	private func _normalizeContentTypes(_ types: [UTType]) -> [UTType] {
 		var result: [UTType] = []
 		var needsGenericFallback = false
 		
 		for type in types {
+			if type == .item {
+				needsGenericFallback = true
+				continue
+			}
 			if type.isDynamic {
 				needsGenericFallback = true
 			}
@@ -139,13 +147,8 @@ public final class DuoDocumentPickerPresenter: NSObject, UIDocumentPickerDelegat
 		}
 		
 		if result.isEmpty || needsGenericFallback {
-			// Include concrete system UTType.data and UTType.item so custom extensions
-			// open instantaneously and are never greyed out across File Providers.
 			if !result.contains(.data) {
 				result.append(.data)
-			}
-			if !result.contains(.item) {
-				result.append(.item)
 			}
 		}
 		
@@ -169,7 +172,6 @@ public final class DuoDocumentPickerPresenter: NSObject, UIDocumentPickerDelegat
 		}
 		
 		while let presented = top.presentedViewController, !presented.isBeingDismissed {
-			// Do not present on top of a transient alert or context menu controller
 			if presented is UIAlertController {
 				break
 			}
@@ -197,12 +199,18 @@ public final class DuoDocumentPickerPresenter: NSObject, UIDocumentPickerDelegat
 	
 	nonisolated public func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
 		Task { @MainActor in
+			if controller.presentingViewController != nil && !controller.isBeingDismissed {
+				controller.dismiss(animated: true)
+			}
 			self._finish(urls: urls)
 		}
 	}
 	
 	nonisolated public func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
 		Task { @MainActor in
+			if controller.presentingViewController != nil && !controller.isBeingDismissed {
+				controller.dismiss(animated: true)
+			}
 			self._finish(urls: [])
 		}
 	}
@@ -286,10 +294,9 @@ public struct FileImporterRepresentableView: UIViewControllerRepresentable {
 	}
 	
 	public func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
-		var types = allowedContentTypes
+		var types = allowedContentTypes.filter { $0 != .item }
 		if types.contains(where: { $0.isDynamic }) || types.isEmpty {
 			if !types.contains(.data) { types.append(.data) }
-			if !types.contains(.item) { types.append(.item) }
 		}
 		let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: true)
 		picker.delegate = context.coordinator

@@ -172,6 +172,30 @@ struct SigningOptionsView: View {
 			Text(.localized("This option merges entitlements with the embedded entitlements from the app you're signing."))
 		}
 		
+		if temporaryOptions == nil {
+			NBSection("1-Tap Presets") {
+				DuoPresetPickerStrip(options: $options)
+					.listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
+			}
+			
+			NBSection("iPhone Duo SDK Patcher") {
+				_toggle(
+					"Force iPhone Duo Display (SDK 27.1)",
+					systemImage: "rectangle.split.2x1",
+					isOn: $options.experiment_supportDuoSDK,
+					temporaryValue: temporaryOptions?.experiment_supportDuoSDK
+				)
+				_toggle(
+					"Unlock Duo Orientations & Split View",
+					systemImage: "arrow.up.left.and.arrow.down.right",
+					isOn: $options.experiment_unlockDuoOrientations,
+					temporaryValue: temporaryOptions?.experiment_unlockDuoOrientations
+				)
+			} footer: {
+				Text("Upgrades arm64 Mach-O executables below SDK 27.1 to iOS 27.1 (0x001B0100) and cleans duplicate LC_RPATH entries before signing so apps run edge-to-edge on iPhone Duo. Optionally unlocks Portrait + Landscape orientations and Split View in Info.plist.")
+			}
+		}
+		
 		NBSection(.localized("Experiments")) {			
 			_toggle(
 				.localized("Replace Substrate with ElleKit"),

@@ -16,8 +16,10 @@ struct LibraryDuoInspectorView: View {
 	let signedCount: Int
 	let importedCount: Int
 	let onSign: (AppInfoPresentable) -> Void
+	let onSignWithTweak: (AppInfoPresentable) -> Void
 	let onInstall: (AppInfoPresentable) -> Void
 	let onExport: (AppInfoPresentable) -> Void
+	let onExportDuoPatched: (AppInfoPresentable) -> Void
 	let onInfo: (AppInfoPresentable) -> Void
 	let onImportFiles: () -> Void
 	let onImportURL: () -> Void
@@ -32,6 +34,7 @@ struct LibraryDuoInspectorView: View {
 			}
 		}
 		.background(Color(.systemGroupedBackground))
+		.duoScreenDropTarget()
 		.navigationTitle(app?.name ?? "Feather Duo")
 		.navigationBarTitleDisplayMode(.inline)
 	}
@@ -47,6 +50,10 @@ extension LibraryDuoInspectorView {
 		let minOS: String? = {
 			guard let dir = Storage.shared.getAppDirectory(for: app) else { return nil }
 			return Bundle(url: dir)?.minimumOSVersion
+		}()
+		let duoInspection: DuoAppSDKInspection? = {
+			guard let dir = Storage.shared.getAppDirectory(for: app) else { return nil }
+			return DuoSDKPatcher.inspectAppBundle(at: dir)
 		}()
 		
 		VStack(spacing: 18) {
@@ -143,6 +150,14 @@ extension LibraryDuoInspectorView {
 					}
 				}
 				
+				_utilityButton(title: "Sign + Tweak", icon: "syringe") {
+					onSignWithTweak(app)
+				}
+				
+				_utilityButton(title: "Duo IPA (27.1)", icon: "wand.and.stars") {
+					onExportDuoPatched(app)
+				}
+				
 				_utilityButton(title: .localized("Get Info"), icon: "info.circle") {
 					onInfo(app)
 				}
@@ -152,6 +167,11 @@ extension LibraryDuoInspectorView {
 						UIApplication.open(dir)
 					}
 				}
+			}
+			
+			// Pre-Flight Duo Readiness Card
+			if let duoInspection {
+				DuoReadinessCardView(inspection: duoInspection)
 			}
 			
 			// Certificate Card (if signed)

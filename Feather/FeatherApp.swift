@@ -30,6 +30,7 @@ struct FeatherApp: App {
 				.environment(\.managedObjectContext, storage.context)
 				.environmentObject(duoEnvironment)
 				.observeDuoEnvironment()
+				.duoDropTarget()
 				.overlay(alignment: .top) {
 					DownloadHeaderView(downloadManager: downloadManager)
 						.duoReadableWidth(520)
@@ -145,8 +146,10 @@ struct FeatherApp: App {
 		} else {
 			if url.pathExtension == "ipa" || url.pathExtension == "tipa" {
 				if FileManager.default.isFileFromFileProvider(at: url) {
-					guard url.startAccessingSecurityScopedResource() else { return }
-					FR.handlePackageFile(url) { _ in }
+					let scoped = url.startAccessingSecurityScopedResource()
+					FR.handlePackageFile(url) { _ in
+						if scoped { url.stopAccessingSecurityScopedResource() }
+					}
 				} else {
 					FR.handlePackageFile(url) { _ in }
 				}

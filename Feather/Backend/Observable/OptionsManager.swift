@@ -122,6 +122,10 @@ struct Options: Codable, Equatable {
 
 	// MARK: Experiments
 	
+	/// Patches arm64 Mach-O executable SDK below 27.1 to iOS 27.1 (0x001B0100) and cleans duplicate LC_RPATHs
+	var experiment_supportDuoSDK: Bool
+	/// Unlocks iPhone landscape orientations and disables UIRequiresFullScreen in Info.plist for Duo Split View
+	var experiment_unlockDuoOrientations: Bool
 	/// Modifies app to support liquid glass
 	var experiment_supportLiquidGlass: Bool
 	/// Modifies app to disable liquid glass
@@ -169,6 +173,8 @@ struct Options: Codable, Equatable {
 		
 		// MARK: Experiments
 		
+		experiment_supportDuoSDK: false,
+		experiment_unlockDuoOrientations: false,
 		experiment_supportLiquidGlass: false,
 		experiment_disableLiquidGlass: false,
 		experiment_replaceSubstrateWithEllekit: false,

@@ -49,6 +49,7 @@ final class SigningHandler: NSObject {
 		try _fileManager.copyItem(at: appUrl, to: movedAppURL)
 		_movedAppPath = movedAppURL
 		Logger.misc.info("[\(self._uuid)] Moved Payload to: \(movedAppURL.path)")
+		DuoSigningLogger.record("Prepared payload: \(movedAppURL.lastPathComponent)", level: .info)
 	}
 	
 	func modify() async throws {
@@ -72,9 +73,11 @@ final class SigningHandler: NSObject {
 		}
 		
 		try await _modifyDict(using: infoDictionary, with: _options, to: movedAppPath)
+		DuoSigningLogger.record("Updated Info.plist\(_options.experiment_unlockDuoOrientations ? " (unlocked Duo orientations & Split View)" : "").", level: .info)
 		
 		if let icon = appIcon {
 			try await _modifyDict(using: infoDictionary, for: icon, to: movedAppPath)
+			DuoSigningLogger.record("Applied custom app icon.", level: .info)
 		}
 		
 		if let name = _options.appName {
@@ -88,23 +91,32 @@ final class SigningHandler: NSObject {
 		try await _removePresetFiles(for: movedAppPath)
 		try await _removeWatchIfNeeded(for: movedAppPath)
 		
-		if _options.experiment_supportLiquidGlass {
+		if _options.experiment_supportLiquidGlass && !_options.experiment_supportDuoSDK {
 			try await _locateMachosAndChangeToSDK26(for: movedAppPath)
+			DuoSigningLogger.record("Patched executable to SDK 26 (Liquid Glass).", level: .info)
 		}
 		
 		if _options.experiment_replaceSubstrateWithEllekit {
 			try await _inject(for: movedAppPath, with: _options)
+			DuoSigningLogger.record("Injected tweaks (ElleKit mode).", level: .info)
 		} else {
 			if !_options.injectionFiles.isEmpty {
 				try await _inject(for: movedAppPath, with: _options)
+				DuoSigningLogger.record("Injected \(_options.injectionFiles.count) tweak(s).", level: .info)
 			}
 		}
 		
 		// iOS "26" (19) needs special treatment
 		try await _locateMachosAndFixupArm64eSlice(for: movedAppPath)
 		
+		// Duo SDK Patcher: upgrade Mach-O SDK < 27.1 to 27.1 (0x001B0100) & deduplicate LC_RPATHs before signing
+		if _options.experiment_supportDuoSDK {
+			try DuoSDKPatcher.patchAppBundle(at: movedAppPath)
+		}
+		
 		if _options.mergeEntitlements && _options.appEntitlementsFile == nil {
 			try await _mergeEntitlements(for: movedAppPath, with: _options)
+			DuoSigningLogger.record("Merged binary entitlements.", level: .info)
 		}
 		
 		let handler = ZsignHandler(appUrl: movedAppPath, options: _options, cert: appCertificate)
@@ -114,12 +126,12 @@ final class SigningHandler: NSObject {
 			_options.signingOption == .default,
 			appCertificate != nil
 		{
+			DuoSigningLogger.record("Signing with Zsign (\(appCertificate?.nickname ?? "Certificate"))…", level: .info)
 			try await handler.sign()
-//		} else if _options.signingOption == .adhoc {
-//			try await handler.adhocSign()
 		} else if _options.signingOption == .onlyModify {
-			//
+			DuoSigningLogger.record("Modify-only mode: skipped Zsign.", level: .info)
 		} else {
+			DuoSigningLogger.record("Signing aborted: missing certificate.", level: .error)
 			throw SigningFileHandlerError.missingCertifcate
 		}
 		
@@ -127,8 +139,10 @@ final class SigningHandler: NSObject {
 		try await self.addToDatabase()
 		
 		if let error = handler.hadError {
+			DuoSigningLogger.record("Zsign error: \(error.localizedDescription)", level: .error)
 			throw error
 		}
+		DuoSigningLogger.record("Signed and saved to Library.", level: .success)
 	}
 	
 	func move() async throws {
@@ -207,6 +221,14 @@ extension SigningHandler {
 		
 		if options.experiment_disableLiquidGlass { infoDictionary.setObject(true, forKey: "UIDesignRequiresCompatibility" as NSCopying) }
 		if options.experiment_supportLiquidGlass { infoDictionary.setObject(false, forKey: "UIDesignRequiresCompatibility" as NSCopying) }
+		if options.experiment_unlockDuoOrientations {
+			infoDictionary.setObject(false, forKey: "UIRequiresFullScreen" as NSCopying)
+			infoDictionary.setObject([
+				"UIInterfaceOrientationPortrait",
+				"UIInterfaceOrientationLandscapeLeft",
+				"UIInterfaceOrientationLandscapeRight"
+			], forKey: "UISupportedInterfaceOrientations" as NSCopying)
+		}
 		
 		// useless crap
 		if infoDictionary["UISupportedDevices"] != nil {

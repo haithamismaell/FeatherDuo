@@ -33,6 +33,8 @@ struct LibraryCellView: View {
 	var isInspected: Bool = false
 	var embeddedInSplitList: Bool = false
 	var onInspect: (() -> Void)? = nil
+	var onExportDuoPatched: ((AppInfoPresentable) -> Void)? = nil
+	var onSignWithTweak: ((AppInfoPresentable) -> Void)? = nil
 	
 	// MARK: Selections
 	private var _isSelected: Bool {
@@ -188,6 +190,18 @@ extension LibraryCellView {
 				} else {
 					_startUpdateDownload(update)
 				}
+			}
+		}
+		
+		if let onSignWithTweak {
+			Button("Sign with Tweak…", systemImage: "syringe") {
+				onSignWithTweak(app)
+			}
+		}
+		
+		if let onExportDuoPatched {
+			Button("Export Duo-Patched IPA (27.1)", systemImage: "wand.and.stars") {
+				onExportDuoPatched(app)
 			}
 		}
 		

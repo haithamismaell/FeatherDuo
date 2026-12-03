@@ -65,6 +65,7 @@ struct SigningTweaksView: View {
 			guard !urls.isEmpty else { return }
 			
 			for url in urls {
+				DuoTweakVault.shared.saveToVault(from: url)
 				FileManager.default.moveAndStore(url, with: "FeatherTweak") { url in
 					options.injectionFiles.append(url)
 				}

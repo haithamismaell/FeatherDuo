@@ -59,6 +59,8 @@ final class AppFileHandler: NSObject, @unchecked Sendable {
 		
 		try await withCheckedThrowingContinuation { continuation in
 			DispatchQueue.global(qos: .utility).async {
+				var lastProgressTime: CFAbsoluteTime = 0
+				var lastReportedProgress: Double = -1
 				do {
 					try Zip.unzipFile(
 						self._ipa,
@@ -66,16 +68,23 @@ final class AppFileHandler: NSObject, @unchecked Sendable {
 						overwrite: true,
 						password: nil,
 						progress: { progress in
-							if let download = download {
-								DispatchQueue.main.async {
-									download.unpackageProgress = progress
-									
-									#if !targetEnvironment(macCatalyst)
-									if #available(iOS 26.0, *) {
-										BackgroundTaskManager.shared.updateProgress(for: download.id, progress: download.overallProgress)
-									}
-									#endif
+							guard let download = download else { return }
+							let now = CFAbsoluteTimeGetCurrent()
+							// Throttle UI & background task updates so >100MB IPAs with thousands
+							// of files never flood the main thread or trigger Jetsam/watchdog kills.
+							guard progress >= 0.999 || (now - lastProgressTime) >= 0.08 || abs(progress - lastReportedProgress) >= 0.02 else {
+								return
+							}
+							lastProgressTime = now
+							lastReportedProgress = progress
+							DispatchQueue.main.async {
+								download.unpackageProgress = progress
+								
+								#if !targetEnvironment(macCatalyst)
+								if #available(iOS 26.0, *) {
+									BackgroundTaskManager.shared.updateProgress(for: download.id, progress: download.overallProgress)
 								}
+								#endif
 							}
 						}
 					)
