@@ -2,10 +2,10 @@
 //  DuoDropHandler.swift
 //  Feather Duo
 //
-//  Full-screen Split View drag & drop for iPhone Duo (iOS 27.2).
-//  Proxies UICollectionView.dropDelegate (so SwiftUI List / UpdateCoalescingCollectionView
-//  accepts external file drops across 100% of the screen while preserving local drags),
-//  paired with SwiftUI DropDelegate and window-level UIKit UIDropInteraction.
+//  Full-screen Split View & cross-app drag & drop for iPhone Duo (iOS 27.2).
+//  Uses pure UIKit drop handling (DuoCollectionDropProxy for List/UICollectionView +
+//  DuoWindowDropManager on UIWindow for empty states, Inspector, toolbars, and tabs),
+//  paired with DuoFileCoordinatorGuard.m to prevent iOS 27.2.1 Foundation nil-intent crashes.
 //
 
 import SwiftUI
@@ -21,15 +21,20 @@ final class DuoDropState: ObservableObject {
 	
 	private var toastDismissTask: Task<Void, Never>?
 	private var targetWatchdogTask: Task<Void, Never>?
+	private var lastWatchdogReset: CFAbsoluteTime = 0
 	
 	private init() {}
 	
 	func markTargeted() {
+		let now = CFAbsoluteTimeGetCurrent()
 		if !isTargeted {
 			withAnimation(.snappy(duration: 0.18)) {
 				isTargeted = true
 			}
+			lastWatchdogReset = 0
 		}
+		guard (now - lastWatchdogReset) >= 0.25 else { return }
+		lastWatchdogReset = now
 		targetWatchdogTask?.cancel()
 		targetWatchdogTask = Task { @MainActor in
 			try? await Task.sleep(nanoseconds: 1_500_000_000)
@@ -42,6 +47,7 @@ final class DuoDropState: ObservableObject {
 	func clearTargeted() {
 		targetWatchdogTask?.cancel()
 		targetWatchdogTask = nil
+		lastWatchdogReset = 0
 		if isTargeted {
 			withAnimation(.easeOut(duration: 0.14)) {
 				isTargeted = false
@@ -55,7 +61,7 @@ final class DuoDropState: ObservableObject {
 			toastMessage = text
 		}
 		toastDismissTask = Task { @MainActor in
-			try? await Task.sleep(nanoseconds: 2_800_000_000)
+			try? await Task.sleep(nanoseconds: 3_200_000_000)
 			if !Task.isCancelled {
 				withAnimation(.easeOut) {
 					toastMessage = nil
@@ -65,75 +71,8 @@ final class DuoDropState: ObservableObject {
 	}
 }
 
-// MARK: - Provider Deduplicator
-
-private final class DuoDropDeduplicator: @unchecked Sendable {
-	static let shared = DuoDropDeduplicator()
-	private let lock = NSLock()
-	private var recentProviderIDs: [ObjectIdentifier: Date] = [:]
-	
-	func claim(_ provider: NSItemProvider) -> Bool {
-		let id = ObjectIdentifier(provider)
-		let now = Date()
-		lock.lock()
-		defer { lock.unlock() }
-		recentProviderIDs = recentProviderIDs.filter { now.timeIntervalSince($0.value) < 5.0 }
-		if recentProviderIDs[id] != nil {
-			return false
-		}
-		recentProviderIDs[id] = now
-		return true
-	}
-}
-
-// MARK: - SwiftUI DropDelegate (Covers Rows, Empty States, Inspector, ScrollViews & Tabs)
-
-struct DuoSwiftUIDropDelegate: DropDelegate {
-	static let shared = DuoSwiftUIDropDelegate()
-	static let acceptedTypes: [UTType] = [.item, .data, .fileURL, .ipa, .tipa]
-	
-	func validateDrop(info: DropInfo) -> Bool {
-		true
-	}
-	
-	func dropEntered(info: DropInfo) {
-		Task { @MainActor in
-			DuoDropState.shared.markTargeted()
-		}
-	}
-	
-	func dropUpdated(info: DropInfo) -> DropProposal? {
-		Task { @MainActor in
-			DuoDropState.shared.markTargeted()
-		}
-		return DropProposal(operation: .copy)
-	}
-	
-	func dropExited(info: DropInfo) {
-		Task { @MainActor in
-			DuoDropState.shared.clearTargeted()
-		}
-	}
-	
-	func performDrop(info: DropInfo) -> Bool {
-		Task { @MainActor in
-			DuoDropState.shared.clearTargeted()
-		}
-		var providers = info.itemProviders(for: [.item])
-		if providers.isEmpty {
-			providers = info.itemProviders(for: Self.acceptedTypes)
-		}
-		guard !providers.isEmpty else { return false }
-		DuoWindowDropManager.importProviders(providers)
-		return true
-	}
-}
-
 // MARK: - UICollectionView Drop Proxy (Unblocks SwiftUI List Full-Screen Drops)
 
-/// Wraps SwiftUI List's internal `UpdateCoalescingCollectionView.dropDelegate`.
-/// External drops (Files / Safari / Telegram / Mail in Split View) are handled directly
-/// across 100% of the List area; local in-app drags forward untouched to SwiftUI's delegate.
 @MainActor
 final class DuoCollectionDropProxy: NSObject, UICollectionViewDropDelegate {
 	weak var originalDelegate: (any UICollectionViewDropDelegate)?
@@ -196,29 +135,30 @@ final class DuoCollectionDropProxy: NSObject, UICollectionViewDropDelegate {
 	
 	func collectionView(_ collectionView: UICollectionView, performDropWith coordinator: any UICollectionViewDropCoordinator) {
 		if _isExternalDrop(coordinator.session) {
-			let providers = coordinator.session.items.map(\.itemProvider)
 			DuoDropState.shared.clearTargeted()
-			DuoWindowDropManager.importProviders(providers)
+			DuoWindowDropManager.shared.beginDropSynchronously(items: coordinator.session.items)
 			return
 		}
 		originalDelegate?.collectionView(collectionView, performDropWith: coordinator)
 	}
 }
 
-// MARK: - Window-Level UIKit Drop Manager + CollectionView Hook
+// MARK: - Window-Level UIKit Drop Manager
 
 @MainActor
 final class DuoWindowDropManager: NSObject, UIDropInteractionDelegate {
 	static let shared = DuoWindowDropManager()
 	
-	private var installedViews = NSHashTable<UIView>.weakObjects()
+	private var installedWindows = NSHashTable<UIWindow>.weakObjects()
 	private var collectionProxies = NSMapTable<UICollectionView, DuoCollectionDropProxy>.weakToStrongObjects()
+	private var recentSessionItems = NSHashTable<UIDragItem>.weakObjects()
 	
 	private override init() {
 		super.init()
 	}
 	
 	func installOnActiveWindows() {
+		guard !DuoDropState.shared.isTargeted else { return }
 		for scene in UIApplication.shared.connectedScenes {
 			guard let windowScene = scene as? UIWindowScene else { continue }
 			for window in windowScene.windows {
@@ -228,24 +168,19 @@ final class DuoWindowDropManager: NSObject, UIDropInteractionDelegate {
 	}
 	
 	func install(in window: UIWindow) {
-		_installInteraction(on: window)
-		if let rootView = window.rootViewController?.view {
-			_installInteraction(on: rootView)
+		guard !DuoDropState.shared.isTargeted else { return }
+		if !installedWindows.contains(window) {
+			let interaction = UIDropInteraction(delegate: self)
+			interaction.allowsSimultaneousDropSessions = true
+			window.addInteraction(interaction)
+			installedWindows.add(window)
 		}
 		_wrapCollectionViews(in: window)
 	}
 	
-	private func _installInteraction(on view: UIView) {
-		guard !installedViews.contains(view) else { return }
-		let interaction = UIDropInteraction(delegate: self)
-		interaction.allowsSimultaneousDropSessions = true
-		view.addInteraction(interaction)
-		installedViews.add(view)
-	}
-	
 	private func _wrapCollectionViews(in view: UIView) {
 		if let collectionView = view as? UICollectionView {
-			if !(collectionView.dropDelegate is DuoCollectionDropProxy) {
+			if !collectionView.hasActiveDrop && !(collectionView.dropDelegate is DuoCollectionDropProxy) {
 				let proxy = DuoCollectionDropProxy(originalDelegate: collectionView.dropDelegate)
 				collectionProxies.setObject(proxy, forKey: collectionView)
 				collectionView.dropDelegate = proxy
@@ -280,126 +215,176 @@ final class DuoWindowDropManager: NSObject, UIDropInteractionDelegate {
 	}
 	
 	func dropInteraction(_ interaction: UIDropInteraction, performDrop session: any UIDropSession) {
-		let providers = session.items.map(\.itemProvider)
 		DuoDropState.shared.clearTargeted()
-		Self.importProviders(providers)
+		beginDropSynchronously(items: session.items)
 	}
 	
-	// MARK: - Multi-Tier File Loader (Zero-RAM-Buffer for >100MB IPAs, Deduplicated)
+	// MARK: - Crash-Protected Multi-Method Drop Loader
 	
-	nonisolated static func importProviders(_ providers: [NSItemProvider]) {
-		for provider in providers {
-			guard DuoDropDeduplicator.shared.claim(provider) else { continue }
-			importProvider(provider)
-		}
-	}
-	
-	private nonisolated static func importProvider(_ provider: NSItemProvider) {
-		if let name = provider.suggestedName, !name.isEmpty {
-			Task { @MainActor in
+	func beginDropSynchronously(items: [UIDragItem]) {
+		for dragItem in items {
+			guard !recentSessionItems.contains(dragItem) else { continue }
+			recentSessionItems.add(dragItem)
+			
+			let provider = dragItem.itemProvider
+			let suggestedName = provider.suggestedName
+			let registered = provider.registeredTypeIdentifiers
+			DuoSigningLogger.record("Drop received: name=\(suggestedName ?? "nil") types=[\(registered.joined(separator: ", "))]", level: .info)
+			
+			if let name = suggestedName, !name.isEmpty {
 				DuoDropState.shared.showToast("Loading \(name)…")
 			}
+			
+			let candidates = Self._orderedFileTypes(for: provider)
+			Self._attemptLoad(provider: provider, candidates: candidates, index: 0, phase: 0, suggestedName: suggestedName)
 		}
-		
-		// Prioritize concrete file/IPA/archive UTIs ahead of public.data so iOS never
-		// buffers a >100MB IPA into RAM over XPC before writing it to disk.
-		var candidates: [String] = []
-		let registered = provider.registeredTypeIdentifiers
-		let deferredGeneric = Set([UTType.data.identifier, UTType.content.identifier])
-		for id in registered where !deferredGeneric.contains(id) {
-			if !candidates.contains(id) {
-				candidates.append(id)
-			}
-		}
-		for fallback in [UTType.fileURL.identifier, UTType.item.identifier, UTType.zip.identifier] {
-			if !candidates.contains(fallback) && provider.hasItemConformingToTypeIdentifier(fallback) {
-				candidates.append(fallback)
-			}
-		}
-		for id in registered where deferredGeneric.contains(id) {
-			if !candidates.contains(id) {
-				candidates.append(id)
-			}
-		}
-		if !candidates.contains(UTType.data.identifier) && provider.hasItemConformingToTypeIdentifier(UTType.data.identifier) {
-			candidates.append(UTType.data.identifier)
-		}
-		
-		// Try loadInPlaceFileRepresentation first (zero memory spike & APFS CoW clone for huge IPAs),
-		// falling back to loadFileRepresentation only if in-place access fails.
-		_loadNextCandidate(provider: provider, candidates: candidates, index: 0, preferInPlace: true)
 	}
 	
-	private nonisolated static func _loadNextCandidate(
+	/// Phases:
+	/// 0 = loadFileRepresentation across candidates
+	/// 1 = loadInPlaceFileRepresentation across candidates
+	/// 2 = loadDataRepresentation across candidates
+	/// 3 = loadObject(ofClass: URL.self) / loadItem(public.file-url)
+	private nonisolated static func _attemptLoad(
 		provider: NSItemProvider,
 		candidates: [String],
 		index: Int,
-		preferInPlace: Bool
+		phase: Int,
+		suggestedName: String?
 	) {
-		guard index < candidates.count else {
-			if preferInPlace {
-				_loadNextCandidate(provider: provider, candidates: candidates, index: 0, preferInPlace: false)
-				return
-			}
-			// Final fallback: loadObject(ofClass: URL.self)
-			if provider.canLoadObject(ofClass: URL.self) {
-				_ = provider.loadObject(ofClass: URL.self) { url, _ in
-					guard let url else {
-						Task { @MainActor in
-							DuoDropState.shared.showToast("Could not read dropped file")
-						}
-						return
+		if phase < 3 && index >= candidates.count {
+			_attemptLoad(provider: provider, candidates: candidates, index: 0, phase: phase + 1, suggestedName: suggestedName)
+			return
+		}
+		
+		switch phase {
+		case 0:
+			let typeID = candidates[index]
+			_ = provider.loadFileRepresentation(forTypeIdentifier: typeID) { tempURL, error in
+				if let tempURL {
+					autoreleasepool {
+						_copyAndRoute(sourceURL: tempURL, typeID: typeID, suggestedName: suggestedName)
 					}
-					DispatchQueue.global(qos: .userInitiated).async {
+				} else {
+					DuoSigningLogger.record("Drop p0 loadFile(\(typeID)) failed: \(error?.localizedDescription ?? "nil")", level: .warning)
+					_attemptLoad(provider: provider, candidates: candidates, index: index + 1, phase: 0, suggestedName: suggestedName)
+				}
+			}
+			
+		case 1:
+			let typeID = candidates[index]
+			_ = provider.loadInPlaceFileRepresentation(forTypeIdentifier: typeID) { fileURL, isInPlace, error in
+				if let fileURL {
+					autoreleasepool {
+						let scoped = isInPlace ? fileURL.startAccessingSecurityScopedResource() : false
+						defer { if scoped { fileURL.stopAccessingSecurityScopedResource() } }
+						_copyAndRoute(sourceURL: fileURL, typeID: typeID, suggestedName: suggestedName)
+					}
+				} else {
+					DuoSigningLogger.record("Drop p1 loadInPlace(\(typeID)) failed: \(error?.localizedDescription ?? "nil")", level: .warning)
+					_attemptLoad(provider: provider, candidates: candidates, index: index + 1, phase: 1, suggestedName: suggestedName)
+				}
+			}
+			
+		case 2:
+			let typeID = candidates[index]
+			_ = provider.loadDataRepresentation(forTypeIdentifier: typeID) { data, error in
+				if let data, !data.isEmpty {
+					autoreleasepool {
+						_writeDataAndRoute(data: data, typeID: typeID, suggestedName: suggestedName)
+					}
+				} else {
+					DuoSigningLogger.record("Drop p2 loadData(\(typeID)) failed: \(error?.localizedDescription ?? "nil")", level: .warning)
+					_attemptLoad(provider: provider, candidates: candidates, index: index + 1, phase: 2, suggestedName: suggestedName)
+				}
+			}
+			
+		default:
+			if provider.canLoadObject(ofClass: URL.self) {
+				_ = provider.loadObject(ofClass: URL.self) { url, error in
+					if let url, url.isFileURL {
 						autoreleasepool {
 							let scoped = url.startAccessingSecurityScopedResource()
 							defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-							_stageAndRoute(sourceURL: url, suggestedName: provider.suggestedName, canMoveDirectly: false)
+							_copyAndRoute(sourceURL: url, typeID: nil, suggestedName: suggestedName)
+						}
+					} else {
+						DuoSigningLogger.record("Drop p3 loadObject(URL) failed: \(error?.localizedDescription ?? "nil")", level: .error)
+						Task { @MainActor in
+							DuoDropState.shared.showToast("Files drag unavailable on iOS 27.2 — use + Import or Share → Feather Duo")
 						}
 					}
 				}
 			} else {
 				Task { @MainActor in
-					DuoDropState.shared.showToast("Could not read dropped file")
-				}
-			}
-			return
-		}
-		
-		let typeID = candidates[index]
-		if preferInPlace {
-			_ = provider.loadInPlaceFileRepresentation(forTypeIdentifier: typeID) { fileURL, isInPlace, _ in
-				guard let fileURL else {
-					_loadNextCandidate(provider: provider, candidates: candidates, index: index + 1, preferInPlace: true)
-					return
-				}
-				// IMPORTANT: NSItemProvider deletes non-in-place temp files as soon as this closure returns,
-				// so perform the APFS move/clone synchronously here inside an autoreleasepool.
-				autoreleasepool {
-					let scoped = isInPlace ? fileURL.startAccessingSecurityScopedResource() : false
-					defer { if scoped { fileURL.stopAccessingSecurityScopedResource() } }
-					_stageAndRoute(sourceURL: fileURL, suggestedName: provider.suggestedName, canMoveDirectly: !isInPlace)
-				}
-			}
-		} else {
-			_ = provider.loadFileRepresentation(forTypeIdentifier: typeID) { tempURL, _ in
-				guard let tempURL else {
-					_loadNextCandidate(provider: provider, candidates: candidates, index: index + 1, preferInPlace: false)
-					return
-				}
-				autoreleasepool {
-					_stageAndRoute(sourceURL: tempURL, suggestedName: provider.suggestedName, canMoveDirectly: true)
+					DuoDropState.shared.showToast("Files drag unavailable on iOS 27.2 — use + Import or Share → Feather Duo")
 				}
 			}
 		}
 	}
 	
-	private nonisolated static func _stageAndRoute(sourceURL: URL, suggestedName: String?, canMoveDirectly: Bool) {
+	private nonisolated static func _orderedFileTypes(for provider: NSItemProvider) -> [String] {
+		let registered = provider.registeredTypeIdentifiers
+		var result: [String] = []
+		
+		for id in registered {
+			let lower = id.lowercased()
+			if lower.hasPrefix("com.apple.pasteboard") || lower.hasPrefix("com.apple.uikit") || lower.contains("url") {
+				continue
+			}
+			if let ut = UTType(id), ut.conforms(to: .url) {
+				continue
+			}
+			if !result.contains(id) {
+				result.append(id)
+			}
+		}
+		
+		for fallback in [UTType.data.identifier, UTType.item.identifier] {
+			if !result.contains(fallback) && provider.hasItemConformingToTypeIdentifier(fallback) {
+				result.append(fallback)
+			}
+		}
+		
+		return result
+	}
+	
+	private nonisolated static func _writeDataAndRoute(
+		data: Data,
+		typeID: String?,
+		suggestedName: String?
+	) {
+		let fm = FileManager.default
+		var fileName = suggestedName ?? "DroppedFile"
+		var ext = (fileName as NSString).pathExtension.lowercased()
+		if ext.isEmpty, let typeID, let ut = UTType(typeID), let preferredExt = ut.preferredFilenameExtension?.lowercased() {
+			ext = preferredExt
+			fileName += ".\(preferredExt)"
+		}
+		
+		let copyDir = fm.temporaryDirectory.appendingPathComponent("FeatherDrop_\(UUID().uuidString)", isDirectory: true)
+		do {
+			try fm.createDirectory(at: copyDir, withIntermediateDirectories: true)
+			let copyURL = copyDir.appendingPathComponent(fileName)
+			try data.write(to: copyURL, options: .atomic)
+			_finalizeAndRoute(copyURL: copyURL, copyDir: copyDir, fileName: fileName, ext: ext)
+		} catch {
+			try? fm.removeItem(at: copyDir)
+			Task { @MainActor in
+				DuoDropState.shared.showToast("Drop write failed: \(error.localizedDescription)")
+			}
+		}
+	}
+	
+	private nonisolated static func _copyAndRoute(
+		sourceURL: URL,
+		typeID: String?,
+		suggestedName: String?
+	) {
 		let fm = FileManager.default
 		var fileName = sourceURL.lastPathComponent
 		var ext = sourceURL.pathExtension.lowercased()
 		
-		// If temp file lacks an extension, preserve extension from provider.suggestedName
 		if ext.isEmpty, let suggested = suggestedName, !suggested.isEmpty {
 			let suggestedExt = (suggested as NSString).pathExtension.lowercased()
 			if !suggestedExt.isEmpty {
@@ -407,59 +392,17 @@ final class DuoWindowDropManager: NSObject, UIDropInteractionDelegate {
 				fileName = suggested
 			}
 		}
+		if ext.isEmpty, let typeID, let ut = UTType(typeID), let preferredExt = ut.preferredFilenameExtension?.lowercased() {
+			ext = preferredExt
+			fileName = (fileName.isEmpty ? "DroppedFile" : fileName) + ".\(preferredExt)"
+		}
 		
 		let copyDir = fm.temporaryDirectory.appendingPathComponent("FeatherDrop_\(UUID().uuidString)", isDirectory: true)
 		do {
 			try fm.createDirectory(at: copyDir, withIntermediateDirectories: true)
-			let stagedURL = copyDir.appendingPathComponent(fileName)
-			if canMoveDirectly {
-				// Instant 0-byte rename for temporary provider copies (no 100MB+ extra disk copy)
-				do {
-					try fm.moveItem(at: sourceURL, to: stagedURL)
-				} catch {
-					try fm.copyItem(at: sourceURL, to: stagedURL)
-				}
-			} else {
-				// Coordinated read + APFS clone for in-place File Provider URLs
-				var coordError: NSError?
-				var copyError: Error?
-				let coordinator = NSFileCoordinator()
-				coordinator.coordinate(readingItemAt: sourceURL, options: [], error: &coordError) { readableURL in
-					do {
-						try fm.copyItem(at: readableURL, to: stagedURL)
-					} catch {
-						copyError = error
-					}
-				}
-				if let copyError {
-					throw copyError
-				}
-				if !fm.fileExists(atPath: stagedURL.path) {
-					try fm.copyItem(at: sourceURL, to: stagedURL)
-				}
-			}
-			
-			Task { @MainActor in
-				DuoDropState.shared.clearTargeted()
-				switch ext {
-				case "ipa", "tipa":
-					// Use "FeatherManualDownload" prefix so DownloadHeaderView displays live unpack progress
-					let id = "FeatherManualDownload_Drop_\(UUID().uuidString)"
-					let dl = DownloadManager.shared.startArchive(from: stagedURL, id: id)
-					try? DownloadManager.shared.handlePachageFile(url: stagedURL, dl: dl) {
-						try? FileManager.default.removeItem(at: copyDir)
-					}
-					DuoDropState.shared.showToast("Importing \(fileName)")
-				case "dylib", "deb":
-					let savedVaultURL = DuoTweakVault.shared.saveToVault(from: stagedURL)
-					NotificationCenter.default.post(name: .duoTweakDropped, object: savedVaultURL ?? stagedURL)
-					DuoDropState.shared.showToast("Saved tweak: \(fileName)")
-					try? fm.removeItem(at: copyDir)
-				default:
-					DuoDropState.shared.showToast("Unsupported file: .\(ext.isEmpty ? "unknown" : ext)")
-					try? fm.removeItem(at: copyDir)
-				}
-			}
+			let copyURL = copyDir.appendingPathComponent(fileName)
+			try fm.copyItem(at: sourceURL, to: copyURL)
+			_finalizeAndRoute(copyURL: copyURL, copyDir: copyDir, fileName: fileName, ext: ext)
 		} catch {
 			try? fm.removeItem(at: copyDir)
 			Task { @MainActor in
@@ -467,9 +410,53 @@ final class DuoWindowDropManager: NSObject, UIDropInteractionDelegate {
 			}
 		}
 	}
+	
+	private nonisolated static func _finalizeAndRoute(
+		copyURL: URL,
+		copyDir: URL,
+		fileName: String,
+		ext: String
+	) {
+		let fm = FileManager.default
+		let resolvedExt: String
+		let finalURL: URL
+		if ext.isEmpty,
+		   let fh = try? FileHandle(forReadingFrom: copyURL),
+		   let magic = try? fh.read(upToCount: 4),
+		   magic == Data([0x50, 0x4B, 0x03, 0x04]) {
+			resolvedExt = "ipa"
+			let renamed = copyDir.appendingPathComponent(fileName + ".ipa")
+			try? fm.moveItem(at: copyURL, to: renamed)
+			finalURL = fm.fileExists(atPath: renamed.path) ? renamed : copyURL
+		} else {
+			resolvedExt = ext
+			finalURL = copyURL
+		}
+		
+		Task { @MainActor in
+			DuoDropState.shared.clearTargeted()
+			switch resolvedExt {
+			case "ipa", "tipa":
+				let id = "FeatherManualDownload_Drop_\(UUID().uuidString)"
+				let dl = DownloadManager.shared.startArchive(from: finalURL, id: id)
+				try? DownloadManager.shared.handlePachageFile(url: finalURL, dl: dl) {
+					try? FileManager.default.removeItem(at: copyDir)
+				}
+				DuoDropState.shared.showToast("Importing \(finalURL.lastPathComponent)")
+			case "dylib", "deb":
+				let savedVaultURL = DuoTweakVault.shared.saveToVault(from: finalURL)
+				NotificationCenter.default.post(name: .duoTweakDropped, object: savedVaultURL ?? finalURL)
+				DuoDropState.shared.showToast("Saved tweak: \(finalURL.lastPathComponent)")
+				try? FileManager.default.removeItem(at: copyDir)
+			default:
+				DuoDropState.shared.showToast("Unsupported file: .\(resolvedExt.isEmpty ? "unknown" : resolvedExt)")
+				try? FileManager.default.removeItem(at: copyDir)
+			}
+		}
+	}
 }
 
-// MARK: - Zero-Size UIKit Hook (Wraps newly created List/UICollectionViews on layout/fold/tab changes)
+// MARK: - Zero-Size UIKit Hook
 
 private struct DuoCollectionDropHook: UIViewRepresentable {
 	func makeUIView(context: Context) -> _HookView {
@@ -495,10 +482,10 @@ private struct DuoCollectionDropHook: UIViewRepresentable {
 		}
 		
 		func installIfNeeded() {
-			guard let window else { return }
+			guard !DuoDropState.shared.isTargeted, let window else { return }
 			DuoWindowDropManager.shared.install(in: window)
 			DispatchQueue.main.async { [weak window] in
-				guard let window else { return }
+				guard !DuoDropState.shared.isTargeted, let window else { return }
 				DuoWindowDropManager.shared.install(in: window)
 			}
 		}
@@ -512,7 +499,6 @@ private struct DuoSplitViewDropModifier: ViewModifier {
 	
 	func body(content: Content) -> some View {
 		content
-			.onDrop(of: DuoSwiftUIDropDelegate.acceptedTypes, delegate: DuoSwiftUIDropDelegate.shared)
 			.background(DuoCollectionDropHook())
 			.onAppear {
 				DuoWindowDropManager.shared.installOnActiveWindows()
@@ -564,16 +550,11 @@ private struct DuoSplitViewDropModifier: ViewModifier {
 }
 
 extension View {
-	/// Root window drop target + full-screen glass drop overlay & toast.
 	func duoDropTarget() -> some View {
 		modifier(DuoSplitViewDropModifier())
 	}
 	
-	/// Attaches SwiftUI DropDelegate + UICollectionView drop proxy hook directly to
-	/// scrollable/list/inspector/row subviews so dropping anywhere on screen works.
 	func duoScreenDropTarget() -> some View {
-		self
-			.onDrop(of: DuoSwiftUIDropDelegate.acceptedTypes, delegate: DuoSwiftUIDropDelegate.shared)
-			.background(DuoCollectionDropHook())
+		background(DuoCollectionDropHook())
 	}
 }

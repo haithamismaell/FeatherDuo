@@ -39,7 +39,9 @@ struct FeatherApp: App {
 				.animation(.smooth, value: downloadManager.manualDownloads.description)
 				.tint(Color(hex: _userTintColorHex))
 				.preferredColorScheme(DuoSceneWindowHelper.preferredColorScheme(from: _userInterfaceStyle))
-				.onOpenURL(perform: _handleURL)
+				.onOpenURL(perform: { url in
+					DuoIncomingURLRouter.shared.handle(url)
+				})
 				.onReceive(NotificationCenter.default.publisher(for: .heartbeatInvalidHost)) { _ in
 					DispatchQueue.main.async {
 						UIAlertController.showAlertWithOk(
@@ -47,6 +49,9 @@ struct FeatherApp: App {
 							message: .localized("Your pairing file is invalid and is incompatible with your device, please import a valid pairing file.")
 						)
 					}
+				}
+				.onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+					DuoIncomingURLRouter.shared.scanInboxIfNeeded()
 				}
 				.onAppear {
 					DuoSceneWindowHelper.applyAppearance(styleRaw: _userInterfaceStyle, tintHex: _userTintColorHex)
@@ -61,6 +66,41 @@ struct FeatherApp: App {
 	}
 	
 	private func _handleURL(_ url: URL) {
+		DuoIncomingURLRouter.shared.handle(url)
+	}
+}
+
+// MARK: - Scene & App URL Router (Handles Cold Launch + Warm Share/Open-In)
+
+@MainActor
+final class DuoIncomingURLRouter {
+	static let shared = DuoIncomingURLRouter()
+	private var recentURLs: [String: Date] = [:]
+	
+	private init() {}
+	
+	func scanInboxIfNeeded() {
+		let fm = FileManager.default
+		guard let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
+		let inbox = docs.appendingPathComponent("Inbox", isDirectory: true)
+		guard let items = try? fm.contentsOfDirectory(at: inbox, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]),
+			  !items.isEmpty else {
+			return
+		}
+		for item in items {
+			handle(item)
+		}
+	}
+	
+	func handle(_ url: URL) {
+		let key = url.absoluteString
+		let now = Date()
+		recentURLs = recentURLs.filter { now.timeIntervalSince($0.value) < 3.0 }
+		if recentURLs[key] != nil {
+			return
+		}
+		recentURLs[key] = now
+		
 		if url.scheme == "featherduo" || url.scheme == "feather" {
 			/// featherduo://import-certificate?p12=<base64>&mobileprovision=<base64>&password=<base64>
 			if url.host == "import-certificate" {
@@ -143,24 +183,117 @@ struct FeatherApp: App {
 					]
 				)
 			}
-		} else {
-			if url.pathExtension == "ipa" || url.pathExtension == "tipa" {
-				if FileManager.default.isFileFromFileProvider(at: url) {
-					let scoped = url.startAccessingSecurityScopedResource()
-					FR.handlePackageFile(url) { _ in
-						if scoped { url.stopAccessingSecurityScopedResource() }
-					}
-				} else {
-					FR.handlePackageFile(url) { _ in }
+		} else if url.isFileURL {
+			_handleIncomingFileURL(url)
+		}
+	}
+	
+	private func _handleIncomingFileURL(_ url: URL) {
+		let ext = url.pathExtension.lowercased()
+		let fileName = url.lastPathComponent
+		DuoSigningLogger.record("Share/Open URL received: \(fileName)", level: .info)
+		
+		let fm = FileManager.default
+		let copyDir = fm.temporaryDirectory.appendingPathComponent("FeatherOpen_\(UUID().uuidString)", isDirectory: true)
+		let scoped = url.startAccessingSecurityScopedResource()
+		defer {
+			if scoped { url.stopAccessingSecurityScopedResource() }
+		}
+		
+		do {
+			try fm.createDirectory(at: copyDir, withIntermediateDirectories: true)
+			let copyURL = copyDir.appendingPathComponent(fileName)
+			try fm.copyItem(at: url, to: copyURL)
+			
+			// Clean up Documents/Inbox copy if iOS placed it there
+			if url.path.contains("/Documents/Inbox/") {
+				try? fm.removeItem(at: url)
+			}
+			
+			let resolvedExt: String
+			let finalURL: URL
+			if ext.isEmpty,
+			   let fh = try? FileHandle(forReadingFrom: copyURL),
+			   let magic = try? fh.read(upToCount: 4),
+			   magic == Data([0x50, 0x4B, 0x03, 0x04]) {
+				resolvedExt = "ipa"
+				let renamed = copyDir.appendingPathComponent(fileName + ".ipa")
+				try? fm.moveItem(at: copyURL, to: renamed)
+				finalURL = fm.fileExists(atPath: renamed.path) ? renamed : copyURL
+			} else {
+				resolvedExt = ext
+				finalURL = copyURL
+			}
+			
+			switch resolvedExt {
+			case "ipa", "tipa":
+				let id = "FeatherManualDownload_Share_\(UUID().uuidString)"
+				let dl = DownloadManager.shared.startArchive(from: finalURL, id: id)
+				try? DownloadManager.shared.handlePachageFile(url: finalURL, dl: dl) {
+					try? FileManager.default.removeItem(at: copyDir)
 				}
-				
-				return
+				DuoDropState.shared.showToast("Importing \(finalURL.lastPathComponent)")
+			case "dylib", "deb":
+				let savedVaultURL = DuoTweakVault.shared.saveToVault(from: finalURL)
+				NotificationCenter.default.post(name: .duoTweakDropped, object: savedVaultURL ?? finalURL)
+				DuoDropState.shared.showToast("Saved tweak: \(finalURL.lastPathComponent)")
+				try? fm.removeItem(at: copyDir)
+			default:
+				DuoDropState.shared.showToast("Unsupported file: .\(resolvedExt.isEmpty ? "unknown" : resolvedExt)")
+				try? fm.removeItem(at: copyDir)
+			}
+		} catch {
+			try? fm.removeItem(at: copyDir)
+			DuoSigningLogger.record("Share/Open copy failed: \(error.localizedDescription)", level: .error)
+			DuoDropState.shared.showToast("Import failed: \(error.localizedDescription)")
+		}
+	}
+}
+
+final class DuoSceneDelegate: NSObject, UIWindowSceneDelegate {
+	func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options connectionOptions: UIScene.ConnectionOptions) {
+		let urls = connectionOptions.urlContexts.map(\.url)
+		guard !urls.isEmpty else { return }
+		DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+			for url in urls {
+				DuoIncomingURLRouter.shared.handle(url)
+			}
+		}
+	}
+	
+	func scene(_ scene: UIScene, openURLContexts URLContexts: Set<UIOpenURLContext>) {
+		let urls = URLContexts.map(\.url)
+		guard !urls.isEmpty else { return }
+		DispatchQueue.main.async {
+			for url in urls {
+				DuoIncomingURLRouter.shared.handle(url)
 			}
 		}
 	}
 }
 
 class AppDelegate: NSObject, UIApplicationDelegate {
+	func application(
+		_ app: UIApplication,
+		open url: URL,
+		options: [UIApplication.OpenURLOptionsKey: Any] = [:]
+	) -> Bool {
+		Task { @MainActor in
+			DuoIncomingURLRouter.shared.handle(url)
+		}
+		return true
+	}
+	
+	func application(
+		_ application: UIApplication,
+		configurationForConnecting connectingSceneSession: UISceneSession,
+		options: UIScene.ConnectionOptions
+	) -> UISceneConfiguration {
+		let config = UISceneConfiguration(name: nil, sessionRole: connectingSceneSession.role)
+		config.delegateClass = DuoSceneDelegate.self
+		return config
+	}
+	
 	func application(
 		_ application: UIApplication,
 		didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
